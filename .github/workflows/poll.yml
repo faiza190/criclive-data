@@ -56,6 +56,43 @@ jobs:
               with open(META, 'w') as f:
                   json.dump(meta, f)
 
+          # CricketData sometimes labels a whole series with the wrong
+          # format (e.g. the ICC Cricket World Cup Qualifier Play-off 2026
+          # is an ODI series but the API says "t20" for every match). The
+          # app shows matchType as-is, so correct it here before publishing.
+          SERIES_FORMAT_OVERRIDES = {
+              # ICC Cricket World Cup Qualifier Play-off 2026 (ODI series)
+              '581a4fc9-e76b-4451-967d-9167f331c78f': 'odi',
+          }
+
+          def fix_match_type(m):
+              if not isinstance(m, dict):
+                  return m
+              mt = str(m.get('matchType', '')).lower().strip()
+              # 1. Known mislabelled series -> pinned format.
+              pinned = SERIES_FORMAT_OVERRIDES.get(m.get('series_id', ''))
+              if pinned:
+                  m['matchType'] = pinned
+                  return m
+              # 2. Safety net: a T20 innings can never exceed 20 overs.
+              # If any innings went past 20 overs, the API label is wrong.
+              if mt in ('t20', 't20i'):
+                  overs = [s.get('o', 0) for s in m.get('score', []) if isinstance(s, dict)]
+                  try:
+                      max_o = max(float(o) for o in overs)
+                  except (TypeError, ValueError):
+                      max_o = 0
+                  if max_o > 50:
+                      m['matchType'] = 'test'
+                  elif max_o > 20:
+                      m['matchType'] = 'odi'
+              return m
+
+          def fix_all(payload):
+              for m in payload.get('data', []) or []:
+                  fix_match_type(m)
+              return payload
+
           def publish(path, payload):
               # The API echoes the key back inside its responses and this
               # repo is public: strip it (plus any nested occurrence) before
@@ -84,6 +121,7 @@ jobs:
 
           if cur.get('status') == 'success':
               cur['fetched_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+              cur = fix_all(cur)
               publish('currentMatches.json', cur)
               meta.pop('backoff_until', None)
               meta.pop('last_reason', None)
@@ -102,13 +140,14 @@ jobs:
 
           # Fixtures/results change rarely: refresh every 6h, never in backoff.
           hour = datetime.datetime.now(datetime.timezone.utc).hour
-          if 'backoff_until' not in meta and hour % 6 == 0:
+          if 'backoff_until' not in meta and (hour % 6 == 0 or os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'):
               try:
                   allm = api_get('matches')
               except Exception as e:  # noqa: BLE001
                   allm = {'status': 'failure', 'reason': f'transport: {e}'}
               if allm.get('status') == 'success':
                   allm['fetched_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                  allm = fix_all(allm)
                   publish('matches.json', allm)
                   changed = True
                   print('matches.json updated:', len(allm.get('data', [])), 'matches')
