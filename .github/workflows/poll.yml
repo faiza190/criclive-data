@@ -142,17 +142,60 @@ jobs:
               except ValueError:
                   return 0
 
+          def innings_derived(inn):
+              # The API sends empty totals/extras objects (verified live
+              # 17 Dec 2026), so derive what the rows prove: batting runs,
+              # wickets fallen, and balls bowled.
+              batting = inn.get('batting') or []
+              bowling = inn.get('bowling') or []
+              bat_runs = sum(b.get('r') or 0 for b in batting
+                             if isinstance(b, dict))
+              wickets = sum(1 for b in batting if isinstance(b, dict)
+                            and b.get('dismissal')
+                            and str(b['dismissal']).lower().replace(' ', '')
+                            not in ('notout', 'retiredhurt'))
+              balls = 0
+              for b in bowling:
+                  if not isinstance(b, dict):
+                      continue
+                  o = b.get('o') or 0
+                  balls += int(o) * 6 + round((o - int(o)) * 10)
+              return bat_runs, wickets, balls
+
+          def enrich_scorecard(entry, match):
+              # Fill empty totals/extras from the summary score so every
+              # app version shows a correct innings header. Extras are
+              # the summary total minus batting runs (never negative).
+              scores = match.get('score') or []
+              for inn, s in zip(entry.get('scorecard') or [], scores):
+                  if not isinstance(inn, dict) or not isinstance(s, dict):
+                      continue
+                  bat_runs, wickets, balls = innings_derived(inn)
+                  if not inn.get('totals'):
+                      inn['totals'] = {
+                          'r': s.get('r'),
+                          'w': max(s.get('w') or 0, wickets),
+                          'o': s.get('o') if s.get('o') else
+                               balls // 6 + (balls % 6) / 10,
+                      }
+                  if not inn.get('extras') and s.get('r') is not None \
+                          and s['r'] >= bat_runs:
+                      inn['extras'] = {'r': s['r'] - bat_runs}
+
           def card_looks_final(entry, match):
-              # A finished match's card is final once every innings total
-              # matches the summary score; until then it may still be
-              # catching up, so allow a later refetch.
+              # A finished match's card is final once every innings'
+              # wickets and balls bowled match the summary score; until
+              # then it may still be catching up, so allow a refetch.
+              # (Totals cannot be compared: the API sends them empty.)
               sc = entry.get('scorecard') or []
               scores = match.get('score') or []
               if not sc or len(sc) < len(scores):
                   return False
               for inn, s in zip(sc, scores):
-                  tot = inn.get('totals') or {}
-                  if tot.get('r') != s.get('r') or tot.get('w') != s.get('w'):
+                  _, wickets, balls = innings_derived(inn)
+                  o = s.get('o') or 0
+                  summary_balls = int(o) * 6 + round((o - int(o)) * 10)
+                  if wickets != (s.get('w') or 0) or balls != summary_balls:
                       return False
               return True
 
@@ -182,6 +225,23 @@ jobs:
               live.sort(key=lambda m: not is_pakistan(m))
               ended.sort(key=lambda m: (not is_pakistan(m), -start_epoch(m)))
 
+              # Backfill totals/extras on already-cached cards (no API
+              # call) and settle their final flag, so finished matches
+              # are not refetched just to fill the header.
+              backfilled = False
+              for m in matches:
+                  e = data.get(m['id']) or {}
+                  if not e.get('scorecard'):
+                      continue
+                  if any(isinstance(i, dict) and not i.get('totals')
+                         for i in e['scorecard']):
+                      enrich_scorecard(e, m)
+                      backfilled = True
+                  if m.get('matchEnded') and not e.get('final') and \
+                          card_looks_final(e, m):
+                      e['final'] = True
+                      backfilled = True
+
               candidates = []
               for m in live:
                   e = data.get(m['id']) or {}
@@ -197,7 +257,7 @@ jobs:
                           continue
                       candidates.append(m)
 
-              changed = False
+              changed = backfilled
               fetched = 0
               for m in candidates:
                   if fetched >= max_per_run or \
@@ -223,6 +283,7 @@ jobs:
                           'matchWinner': d.get('matchWinner', ''),
                           'playerOfMatch': d.get('playerOfMatch', ''),
                       })
+                      enrich_scorecard(entry, m)
                       entry['final'] = bool(m.get('matchEnded')) and \
                           card_looks_final(entry, m)
                       print('scorecard updated:', m.get('name'),
