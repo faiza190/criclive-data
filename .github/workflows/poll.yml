@@ -2,9 +2,18 @@ name: Poll CricketData feed
 
 # Polls the CricketData API and publishes the raw responses as static JSON
 # for the CricLive app to read. The API key lives ONLY in the CRICAPI_KEY
-# repo secret — never in a file. ~76 API calls/day total (every 20 min for
-# current matches + every 6h for fixtures), comfortably inside the free
-# 100/day quota no matter how many app installs read the feed.
+# repo secret — never in a file.
+#
+# Daily quota math (free plan = 100 hits/day, resets 00:00 UTC = 05:00 PKT):
+#   currentMatches every 20 min ......... 72 calls/day
+#   matches (fixtures) every 6h .........  4 calls/day
+#   match_scorecard (hard cap) .......... 16 calls/day
+#   TOTAL ............................... 92 calls/day max
+# so the whole user base stays inside the free quota no matter how many
+# app installs read the feed. Scorecards are cached into scorecards.json
+# (keyed by match id); the app makes zero API calls. Live matches refresh
+# their scorecard at most every 40 min, Pakistan/PSL first; finished
+# matches are fetched once (retried only while their card looks incomplete).
 #
 # Backoff: if the API reports a block, no further calls are made until the
 # backoff window passes (8h for an exhausted daily quota, 30 min for a short
@@ -38,9 +47,13 @@ jobs:
 
           KEY = os.environ['CRICAPI_KEY']
           META = 'meta.json'
+          SCORECARDS = 'scorecards.json'
+          SCORECARD_DAILY_CAP = 16        # hard cap, see quota math above
+          SCORECARD_MIN_INTERVAL = 40 * 60  # per live match, seconds
+          SCORECARD_MAX_PER_RUN = 2
 
-          def api_get(path):
-              url = f'https://api.cricapi.com/v1/{path}?apikey={KEY}&offset=0'
+          def api_get(path, extra=''):
+              url = f'https://api.cricapi.com/v1/{path}?apikey={KEY}&offset=0{extra}'
               req = urllib.request.Request(url, headers={'User-Agent': 'criclive-feed-poller/1.0'})
               with urllib.request.urlopen(req, timeout=30) as r:
                   return json.load(r)
@@ -107,6 +120,152 @@ jobs:
           def git(*args):
               subprocess.run(['git', *args], check=True)
 
+          def load_json_file(path, default):
+              try:
+                  with open(path) as f:
+                      return json.load(f)
+              except (FileNotFoundError, json.JSONDecodeError):
+                  return default
+
+          def is_pakistan(m):
+              teams = [str(t).lower() for t in m.get('teams', [])]
+              return any('pakistan' in t for t in teams) or \
+                  'psl' in str(m.get('name', '')).lower()
+
+          def start_epoch(m):
+              try:
+                  dt = datetime.datetime.fromisoformat(
+                      str(m.get('dateTimeGMT', '')).replace('Z', '+00:00'))
+                  if dt.tzinfo is None:
+                      dt = dt.replace(tzinfo=datetime.timezone.utc)
+                  return dt.timestamp()
+              except ValueError:
+                  return 0
+
+          def card_looks_final(entry, match):
+              # A finished match's card is final once every innings total
+              # matches the summary score; until then it may still be
+              # catching up, so allow a later refetch.
+              sc = entry.get('scorecard') or []
+              scores = match.get('score') or []
+              if not sc or len(sc) < len(scores):
+                  return False
+              for inn, s in zip(sc, scores):
+                  tot = inn.get('totals') or {}
+                  if tot.get('r') != s.get('r') or tot.get('w') != s.get('w'):
+                      return False
+              return True
+
+          def update_scorecards(cur, meta, now):
+              """Cache full scorecards into scorecards.json within budget."""
+              today = datetime.datetime.now(
+                  datetime.timezone.utc).strftime('%Y-%m-%d')
+              if meta.get('scorecard_day') != today:
+                  meta['scorecard_day'] = today
+                  meta['scorecard_calls'] = 0
+              if meta.get('scorecard_disabled_until', 0) > now:
+                  print('Scorecard fetching disabled until',
+                        meta['scorecard_disabled_until'])
+                  return False
+              force = os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
+              interval = 0 if force else SCORECARD_MIN_INTERVAL
+              max_per_run = 4 if force else SCORECARD_MAX_PER_RUN
+
+              store = load_json_file(SCORECARDS, {'status': 'success', 'data': {}})
+              data = store.setdefault('data', {})
+              matches = [m for m in cur.get('data', []) or []
+                         if isinstance(m, dict) and m.get('id')]
+              live = [m for m in matches
+                      if m.get('matchStarted') and not m.get('matchEnded')]
+              ended = [m for m in matches if m.get('matchEnded')
+                       and now - start_epoch(m) < 3 * 86400]
+              live.sort(key=lambda m: not is_pakistan(m))
+              ended.sort(key=lambda m: (not is_pakistan(m), -start_epoch(m)))
+
+              candidates = []
+              for m in live:
+                  e = data.get(m['id']) or {}
+                  if now - e.get('fetched_epoch', 0) >= interval and \
+                          now - e.get('attempt_epoch', 0) >= interval:
+                      candidates.append(m)
+              if not candidates:
+                  for m in ended:
+                      e = data.get(m['id']) or {}
+                      if e.get('final'):
+                          continue
+                      if not force and now - e.get('attempt_epoch', 0) < 3600:
+                          continue
+                      candidates.append(m)
+
+              changed = False
+              fetched = 0
+              for m in candidates:
+                  if fetched >= max_per_run or \
+                          meta.get('scorecard_calls', 0) >= SCORECARD_DAILY_CAP:
+                      break
+                  meta['scorecard_calls'] = meta.get('scorecard_calls', 0) + 1
+                  fetched += 1
+                  try:
+                      resp = api_get('match_scorecard', f"&id={m['id']}")
+                  except Exception as e:  # noqa: BLE001
+                      resp = {'status': 'failure', 'reason': f'transport: {e}'}
+                  entry = data.get(m['id']) or {}
+                  entry['attempt_epoch'] = now
+                  if resp.get('status') == 'success':
+                      d = resp.get('data') or {}
+                      entry.update({
+                          'fetched_at': datetime.datetime.now(
+                              datetime.timezone.utc).isoformat(),
+                          'fetched_epoch': now,
+                          'scorecard': d.get('scorecard') or [],
+                          'tossWinner': d.get('tossWinner', ''),
+                          'tossChoice': d.get('tossChoice', ''),
+                          'matchWinner': d.get('matchWinner', ''),
+                          'playerOfMatch': d.get('playerOfMatch', ''),
+                      })
+                      entry['final'] = bool(m.get('matchEnded')) and \
+                          card_looks_final(entry, m)
+                      print('scorecard updated:', m.get('name'),
+                            len(entry['scorecard']), 'innings, final=',
+                            entry['final'])
+                  else:
+                      reason = str(resp.get('reason', 'unknown'))
+                      print('scorecard fetch failed:', m.get('name'), reason)
+                      if 'hits today exceeded' in reason:
+                          meta['backoff_until'] = now + 8 * 3600
+                          meta['last_reason'] = reason
+                          data[m['id']] = entry
+                          changed = True
+                          break
+                      if any(x in reason.lower() for x in
+                             ('plan', 'upgrade', 'not allowed', 'permission',
+                              'trial', 'fantasy')):
+                          # Endpoint not on this plan: stop trying for a day
+                          # instead of burning budget on every run.
+                          meta['scorecard_disabled_until'] = now + 86400
+                          print('Scorecard endpoint looks plan-gated; '
+                                'disabled for 24h.')
+                  data[m['id']] = entry
+                  changed = True
+
+              ids = {m['id'] for m in matches}
+              for mid in list(data):
+                  e = data[mid]
+                  last = max(e.get('fetched_epoch', 0),
+                             e.get('attempt_epoch', 0))
+                  if mid not in ids and now - last > 4 * 86400:
+                      del data[mid]
+                      changed = True
+
+              if changed:
+                  store['status'] = 'success'
+                  store['fetched_at'] = datetime.datetime.now(
+                      datetime.timezone.utc).isoformat()
+                  publish(SCORECARDS, store)
+                  print('scorecards.json updated:', len(data), 'matches,',
+                        meta.get('scorecard_calls', 0), 'scorecard calls today')
+              return changed
+
           now = time.time()
           meta = load_meta()
           if meta.get('backoff_until', 0) > now:
@@ -127,6 +286,8 @@ jobs:
               meta.pop('last_reason', None)
               changed = True
               print('currentMatches updated:', len(cur.get('data', [])), 'matches')
+              if update_scorecards(cur, meta, now):
+                  changed = True
           else:
               reason = str(cur.get('reason', 'unknown'))
               # Daily quota exhausted -> sleep 8h; short rate block -> 30 min.
@@ -138,9 +299,13 @@ jobs:
 
           save_meta(meta)
 
-          # Fixtures/results change rarely: refresh every 6h, never in backoff.
-          hour = datetime.datetime.now(datetime.timezone.utc).hour
-          if 'backoff_until' not in meta and (hour % 6 == 0 or os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'):
+          # Fixtures/results change rarely: refresh every 6h (first run of
+          # the hour only — the old condition fired 3x per such hour, wasting
+          # 8 calls/day), never in backoff.
+          now_utc = datetime.datetime.now(datetime.timezone.utc)
+          if 'backoff_until' not in meta and (
+                  (now_utc.hour % 6 == 0 and now_utc.minute < 20)
+                  or os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'):
               try:
                   allm = api_get('matches')
               except Exception as e:  # noqa: BLE001
