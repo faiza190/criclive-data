@@ -8,12 +8,17 @@ name: Poll CricketData feed
 #   currentMatches every 20 min ......... 72 calls/day
 #   matches (fixtures) every 6h .........  4 calls/day
 #   match_scorecard (hard cap) .......... 16 calls/day
-#   TOTAL ............................... 92 calls/day max
+#   match_squad (hard cap) ..............  4 calls/day
+#   TOTAL ............................... 96 calls/day max
 # so the whole user base stays inside the free quota no matter how many
 # app installs read the feed. Scorecards are cached into scorecards.json
 # (keyed by match id); the app makes zero API calls. Live matches refresh
 # their scorecard at most every 40 min, Pakistan/PSL first; finished
 # matches are fetched once (retried only while their card looks incomplete).
+# Squads (playing XI) are cached into squads.json the same way: fetched
+# once per match, Pakistan/PSL first, then live, then upcoming within 48h;
+# an empty answer is retried after 6h (squads publish late), and a squad
+# fetched well before the start may refresh once the match is live.
 #
 # Backoff: if the API reports a block, no further calls are made until the
 # backoff window passes (8h for an exhausted daily quota, 30 min for a short
@@ -51,6 +56,10 @@ jobs:
           SCORECARD_DAILY_CAP = 16        # hard cap, see quota math above
           SCORECARD_MIN_INTERVAL = 40 * 60  # per live match, seconds
           SCORECARD_MAX_PER_RUN = 2
+          SQUADS = 'squads.json'
+          SQUAD_DAILY_CAP = 4             # hard cap, see quota math above
+          SQUAD_MAX_PER_RUN = 1
+          SQUAD_RETRY_INTERVAL = 6 * 3600  # empty squad answer, seconds
 
           def api_get(path, extra=''):
               url = f'https://api.cricapi.com/v1/{path}?apikey={KEY}&offset=0{extra}'
@@ -327,6 +336,139 @@ jobs:
                         meta.get('scorecard_calls', 0), 'scorecard calls today')
               return changed
 
+
+          def squad_worth_fetching(m, entry, now):
+              # hasSquad is false for every match in the live feed (checked
+              # 18 Dec 2026), so gate on fantasyEnabled too: match_squad is
+              # a fantasy endpoint, like match_scorecard which works free.
+              if not (m.get('hasSquad') or m.get('fantasyEnabled')):
+                  return False
+              teams = [str(t).strip().lower() for t in m.get('teams', [])]
+              if not teams or 'tbc' in teams:
+                  return False
+              if entry.get('teams'):
+                  # Already cached. Only refresh if it was fetched well
+                  # before the start (probable XI) and the match is now
+                  # live, so the confirmed XI replaces it once.
+                  fetched = entry.get('fetched_epoch', 0)
+                  return bool(m.get('matchStarted')) and \
+                      not m.get('matchEnded') and \
+                      fetched < start_epoch(m) - 2 * 3600 and \
+                      now - entry.get('attempt_epoch', 0) >= 3600
+              # No squad yet (never tried, or empty answer): retry at most
+              # every 6h, squads are often published close to the toss.
+              return now - entry.get('attempt_epoch', 0) >= SQUAD_RETRY_INTERVAL
+
+          def update_squads(cur, meta, now):
+              """Cache playing XI / squads into squads.json within budget."""
+              today = datetime.datetime.now(
+                  datetime.timezone.utc).strftime('%Y-%m-%d')
+              if meta.get('squad_day') != today:
+                  meta['squad_day'] = today
+                  meta['squad_calls'] = 0
+              if meta.get('squad_disabled_until', 0) > now:
+                  print('Squad fetching disabled until',
+                        meta['squad_disabled_until'])
+                  return False
+              force = os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
+              max_per_run = 2 if force else SQUAD_MAX_PER_RUN
+
+              store = load_json_file(SQUADS, {'status': 'success', 'data': {}})
+              data = store.setdefault('data', {})
+              # Current matches plus last-known fixtures, so upcoming
+              # Pakistan/PSL games get their XI before the toss.
+              fixtures = load_json_file('matches.json', {}).get('data', []) or []
+              by_id = {}
+              for m in list(cur.get('data', []) or []) + list(fixtures):
+                  if isinstance(m, dict) and m.get('id'):
+                      by_id[m['id']] = m
+              matches = list(by_id.values())
+
+              def priority(m):
+                  start = start_epoch(m)
+                  if m.get('matchStarted') and not m.get('matchEnded'):
+                      group = 0          # live first
+                  elif not m.get('matchStarted') and start - now < 48 * 3600:
+                      group = 1          # upcoming within 48h
+                  elif m.get('matchEnded') and now - start < 2 * 86400:
+                      group = 2          # just finished
+                  else:
+                      group = 3
+                  return (not is_pakistan(m), group,
+                          start if group == 1 else -start)
+
+              candidates = [m for m in matches
+                            if priority(m)[1] < 3 and
+                            squad_worth_fetching(m, data.get(m['id']) or {}, now)]
+              candidates.sort(key=priority)
+
+              changed = False
+              fetched = 0
+              for m in candidates:
+                  if fetched >= max_per_run or \
+                          meta.get('squad_calls', 0) >= SQUAD_DAILY_CAP:
+                      break
+                  meta['squad_calls'] = meta.get('squad_calls', 0) + 1
+                  fetched += 1
+                  try:
+                      resp = api_get('match_squad', f"&id={m['id']}")
+                  except Exception as e:  # noqa: BLE001
+                      resp = {'status': 'failure', 'reason': f'transport: {e}'}
+                  entry = data.get(m['id']) or {}
+                  entry['attempt_epoch'] = now
+                  if resp.get('status') == 'success':
+                      teams = resp.get('data') or []
+                      players = sum(len(t.get('players') or [])
+                                    for t in teams if isinstance(t, dict))
+                      if players:
+                          entry.update({
+                              'fetched_at': datetime.datetime.now(
+                                  datetime.timezone.utc).isoformat(),
+                              'fetched_epoch': now,
+                              'teams': teams,
+                          })
+                          print('squad updated:', m.get('name'),
+                                len(teams), 'teams,', players, 'players')
+                      else:
+                          print('squad empty (retry in 6h):', m.get('name'))
+                  else:
+                      reason = str(resp.get('reason', 'unknown'))
+                      print('squad fetch failed:', m.get('name'), reason)
+                      if 'hits today exceeded' in reason:
+                          meta['backoff_until'] = now + 8 * 3600
+                          meta['last_reason'] = reason
+                          data[m['id']] = entry
+                          changed = True
+                          break
+                      if any(x in reason.lower() for x in
+                             ('plan', 'upgrade', 'not allowed', 'permission',
+                              'trial', 'fantasy')):
+                          # Endpoint not on this plan: stop trying for a day
+                          # instead of burning budget on every run.
+                          meta['squad_disabled_until'] = now + 86400
+                          print('Squad endpoint looks plan-gated; '
+                                'disabled for 24h.')
+                  data[m['id']] = entry
+                  changed = True
+
+              ids = set(by_id)
+              for mid in list(data):
+                  e = data[mid]
+                  last = max(e.get('fetched_epoch', 0),
+                             e.get('attempt_epoch', 0))
+                  if mid not in ids and now - last > 4 * 86400:
+                      del data[mid]
+                      changed = True
+
+              if changed:
+                  store['status'] = 'success'
+                  store['fetched_at'] = datetime.datetime.now(
+                      datetime.timezone.utc).isoformat()
+                  publish(SQUADS, store)
+                  print('squads.json updated:', len(data), 'matches,',
+                        meta.get('squad_calls', 0), 'squad calls today')
+              return changed
+
           now = time.time()
           meta = load_meta()
           if meta.get('backoff_until', 0) > now:
@@ -348,6 +490,9 @@ jobs:
               changed = True
               print('currentMatches updated:', len(cur.get('data', [])), 'matches')
               if update_scorecards(cur, meta, now):
+                  changed = True
+              if 'backoff_until' not in meta and \
+                      update_squads(cur, meta, now):
                   changed = True
           else:
               reason = str(cur.get('reason', 'unknown'))
