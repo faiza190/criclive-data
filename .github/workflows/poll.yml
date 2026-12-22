@@ -61,6 +61,15 @@ jobs:
           SQUAD_MAX_PER_RUN = 1
           SQUAD_RETRY_INTERVAL = 6 * 3600  # empty squad answer, seconds
 
+          def quota_backoff_until(now):
+              # Daily quota resets at UTC midnight (05:00 PKT). Never sleep
+              # past the reset: an 8h backoff set late in the UTC day would
+              # otherwise keep the feed asleep well into the next morning.
+              dt = datetime.datetime.fromtimestamp(now, datetime.timezone.utc)
+              nxt = (dt + datetime.timedelta(days=1)).replace(
+                  hour=0, minute=2, second=0, microsecond=0)
+              return min(now + 8 * 3600, nxt.timestamp())
+
           def api_get(path, extra=''):
               url = f'https://api.cricapi.com/v1/{path}?apikey={KEY}&offset=0{extra}'
               req = urllib.request.Request(url, headers={'User-Agent': 'criclive-feed-poller/1.0'})
@@ -286,6 +295,7 @@ jobs:
                           'fetched_at': datetime.datetime.now(
                               datetime.timezone.utc).isoformat(),
                           'fetched_epoch': now,
+                          'teams': m.get('teams') or [],
                           'scorecard': d.get('scorecard') or [],
                           'tossWinner': d.get('tossWinner', ''),
                           'tossChoice': d.get('tossChoice', ''),
@@ -302,7 +312,7 @@ jobs:
                       reason = str(resp.get('reason', 'unknown'))
                       print('scorecard fetch failed:', m.get('name'), reason)
                       if 'hits today exceeded' in reason:
-                          meta['backoff_until'] = now + 8 * 3600
+                          meta['backoff_until'] = quota_backoff_until(now)
                           meta['last_reason'] = reason
                           data[m['id']] = entry
                           changed = True
@@ -346,8 +356,8 @@ jobs:
               teams = [str(t).strip().lower() for t in m.get('teams', [])]
               if not teams or 'tbc' in teams:
                   return False
-              if entry.get('teams'):
-                  # Already cached. Only refresh if it was fetched well
+              if entry.get('teams') and entry.get('xi_source') != 'scorecard':
+                  # Real squad cached. Only refresh if it was fetched well
                   # before the start (probable XI) and the match is now
                   # live, so the confirmed XI replaces it once.
                   fetched = entry.get('fetched_epoch', 0)
@@ -359,6 +369,182 @@ jobs:
               # every 6h, squads are often published close to the toss.
               return now - entry.get('attempt_epoch', 0) >= SQUAD_RETRY_INTERVAL
 
+          PLACEHOLDER_NAMES = {'', 'nothing to show', 'unknown',
+                               'unknown player', 'n/a', 'na', 'null',
+                               'none', '-', '--', 'tbd'}
+
+          def _player_name(v):
+              if isinstance(v, dict):
+                  return str(v.get('name') or '').strip()
+              return str(v or '').strip()
+
+          def _real_name(n):
+              return n and n.lower() not in PLACEHOLDER_NAMES
+
+          def derive_playing_xi(card_entry, teams):
+              """Proven Playing XI from a cached scorecard, or [].
+
+              Mirrors derivePlayingXiFromScorecard in the app. A team is
+              included only with exactly 11 distinct real names; fewer or
+              more (impact-player games) means no XI for that team, never
+              a padded guess. Innings labels naming both teams
+              comma-joined do not prove who batted (Bahrain,Bhutan was
+              Bhutan batting), so only single-team labels are trusted
+              and the rest are attributed by player overlap. (WK) only
+              from a stumping; captain/roles are never invented.
+              """
+              team_names = [str(t).strip() for t in teams if str(t).strip()]
+              if len(team_names) != 2:
+                  return []
+              innings = [i for i in card_entry.get('scorecard') or []
+                         if isinstance(i, dict)
+                         and (i.get('batting') or i.get('bowling'))]
+              if not innings:
+                  return []
+
+              def batting_names(inn):
+                  return [n for n in (_player_name(b.get('batsman'))
+                                      for b in inn.get('batting') or []
+                                      if isinstance(b, dict))
+                          if _real_name(n)]
+
+              def fielding_names(inn):
+                  names = [_player_name(b.get('bowler'))
+                           for b in inn.get('bowling') or []
+                           if isinstance(b, dict)]
+                  for b in inn.get('batting') or []:
+                      if isinstance(b, dict):
+                          names.append(_player_name(b.get('bowler')))
+                          names.append(_player_name(b.get('catcher')))
+                  for c in inn.get('catching') or []:
+                      if isinstance(c, dict):
+                          names.append(_player_name(c.get('catcher')))
+                  return [n for n in names if _real_name(n)]
+
+              def label_team(raw):
+                  label = str(raw or '').strip()
+                  if not label or ',' in label:
+                      return -1
+                  part = label
+                  for suffix in (' Inning 1', ' Inning 2', ' Innings 1',
+                                 ' Innings 2', ' Inning 3', ' Inning 4'):
+                      if part.lower().endswith(suffix.lower()):
+                          part = part[:-len(suffix)].strip()
+                          break
+                  for t, name in enumerate(team_names):
+                      if part.lower() == name.lower():
+                          return t
+                  return -1
+
+              batting_team = [label_team(i.get('inning')) for i in innings]
+              if len(innings) == 2 and \
+                      (batting_team[0] >= 0) != (batting_team[1] >= 0):
+                  known = 0 if batting_team[0] >= 0 else 1
+                  batting_team[1 - known] = 1 - batting_team[known]
+              for _ in range(len(innings)):
+                  placed = [set(), set()]
+                  for i, inn in enumerate(innings):
+                      t = batting_team[i]
+                      if t < 0:
+                          continue
+                      placed[t].update(n.lower() for n in batting_names(inn))
+                      placed[1 - t].update(
+                          n.lower() for n in fielding_names(inn))
+                  progressed = False
+                  for i, inn in enumerate(innings):
+                      if batting_team[i] >= 0:
+                          continue
+                      bat = [n.lower() for n in batting_names(inn)]
+                      field = [n.lower() for n in fielding_names(inn)]
+                      def score(t):
+                          return sum(n in placed[t] for n in bat) + \
+                              sum(n in placed[1 - t] for n in field)
+                      s0, s1 = score(0), score(1)
+                      if s0 != s1 and (s0 > 0 or s1 > 0):
+                          batting_team[i] = 0 if s0 > s1 else 1
+                          progressed = True
+                  if not progressed:
+                      break
+
+              ordered = [[], []]
+              seen = [set(), set()]
+              keepers = [set(), set()]
+
+              def add(team, name):
+                  if _real_name(name) and name.lower() not in seen[team]:
+                      seen[team].add(name.lower())
+                      ordered[team].append(name)
+
+              for i, inn in enumerate(innings):
+                  t = batting_team[i]
+                  if t >= 0:
+                      for n in batting_names(inn):
+                          add(t, n)
+              for i, inn in enumerate(innings):
+                  t = batting_team[i]
+                  if t < 0:
+                      continue
+                  for b in inn.get('bowling') or []:
+                      if isinstance(b, dict):
+                          add(1 - t, _player_name(b.get('bowler')))
+                  for b in inn.get('batting') or []:
+                      if not isinstance(b, dict):
+                          continue
+                      add(1 - t, _player_name(b.get('bowler')))
+                      add(1 - t, _player_name(b.get('catcher')))
+                      if str(b.get('dismissal') or '').lower() \
+                              .replace(' ', '') == 'stumped':
+                          keeper = _player_name(b.get('catcher'))
+                          if _real_name(keeper):
+                              keepers[1 - t].add(keeper.lower())
+                  for c in inn.get('catching') or []:
+                      if isinstance(c, dict):
+                          add(1 - t, _player_name(c.get('catcher')))
+
+              result = []
+              for t in range(2):
+                  if len(ordered[t]) != 11:
+                      continue
+                  result.append({
+                      'teamName': team_names[t],
+                      'playingXi': [
+                          {'name': n,
+                           'keeper': n.lower() in keepers[t]}
+                          for n in ordered[t]],
+                  })
+              return result
+
+          def derive_xi_for_all(data, by_id):
+              """Fill squads entries from cached scorecards (no API calls).
+
+              Runs for every match with a cached scorecard, Pakistan/PSL
+              included like any other; derivation is free so no quota cap
+              applies. Real squad data always wins and is never replaced.
+              """
+              cards = load_json_file(SCORECARDS, {}).get('data', {}) or {}
+              changed = False
+              for mid, card in cards.items():
+                  if not isinstance(card, dict) or not card.get('scorecard'):
+                      continue
+                  match = by_id.get(mid) or {}
+                  teams = match.get('teams') or card.get('teams') or []
+                  if len([t for t in teams if str(t).strip()]) != 2:
+                      continue
+                  entry = data.get(mid) or {}
+                  if entry.get('teams') and \
+                          entry.get('xi_source') != 'scorecard':
+                      continue  # real squad data: leave it alone
+                  xi = derive_playing_xi(card, teams)
+                  if xi and entry.get('teams') != xi:
+                      entry['teams'] = xi
+                      entry['xi_source'] = 'scorecard'
+                      data[mid] = entry
+                      changed = True
+                      print('playing XI derived from scorecard:',
+                            match.get('name'),
+                            [len(t['playingXi']) for t in xi])
+              return changed
+
           def update_squads(cur, meta, now):
               """Cache playing XI / squads into squads.json within budget."""
               today = datetime.datetime.now(
@@ -366,10 +552,6 @@ jobs:
               if meta.get('squad_day') != today:
                   meta['squad_day'] = today
                   meta['squad_calls'] = 0
-              if meta.get('squad_disabled_until', 0) > now:
-                  print('Squad fetching disabled until',
-                        meta['squad_disabled_until'])
-                  return False
               force = os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
               max_per_run = 2 if force else SQUAD_MAX_PER_RUN
 
@@ -379,10 +561,27 @@ jobs:
               # Pakistan/PSL games get their XI before the toss.
               fixtures = load_json_file('matches.json', {}).get('data', []) or []
               by_id = {}
-              for m in list(cur.get('data', []) or []) + list(fixtures):
+              # Fixtures first: they go stale (Tbc vs Tbc for finals), so
+              # the fresher currentMatches entry must win per match id.
+              for m in list(fixtures) + list(cur.get('data', []) or []):
                   if isinstance(m, dict) and m.get('id'):
                       by_id[m['id']] = m
               matches = list(by_id.values())
+
+              # Proven XI from cached scorecards first: free, every
+              # eligible match, and it works even while the squad
+              # endpoint is plan-gated. Real squad fetching below only
+              # upgrades it with roles/captain if data ever arrives.
+              derived_changed = derive_xi_for_all(data, by_id)
+              if meta.get('squad_disabled_until', 0) > now:
+                  print('Squad fetching disabled until',
+                        meta['squad_disabled_until'])
+                  if derived_changed:
+                      store['status'] = 'success'
+                      store['fetched_at'] = datetime.datetime.now(
+                          datetime.timezone.utc).isoformat()
+                      publish(SQUADS, store)
+                  return derived_changed
 
               def priority(m):
                   start = start_epoch(m)
@@ -402,7 +601,7 @@ jobs:
                             squad_worth_fetching(m, data.get(m['id']) or {}, now)]
               candidates.sort(key=priority)
 
-              changed = False
+              changed = derived_changed
               fetched = 0
               for m in candidates:
                   if fetched >= max_per_run or \
@@ -427,6 +626,7 @@ jobs:
                               'fetched_epoch': now,
                               'teams': teams,
                           })
+                          entry.pop('xi_source', None)
                           print('squad updated:', m.get('name'),
                                 len(teams), 'teams,', players, 'players')
                       else:
@@ -435,7 +635,7 @@ jobs:
                       reason = str(resp.get('reason', 'unknown'))
                       print('squad fetch failed:', m.get('name'), reason)
                       if 'hits today exceeded' in reason:
-                          meta['backoff_until'] = now + 8 * 3600
+                          meta['backoff_until'] = quota_backoff_until(now)
                           meta['last_reason'] = reason
                           data[m['id']] = entry
                           changed = True
@@ -497,8 +697,12 @@ jobs:
           else:
               reason = str(cur.get('reason', 'unknown'))
               # Daily quota exhausted -> sleep 8h; short rate block -> 30 min.
-              wait = 8 * 3600 if 'hits today exceeded' in reason else 1800
-              meta['backoff_until'] = now + wait
+              if 'hits today exceeded' in reason:
+                  meta['backoff_until'] = quota_backoff_until(now)
+                  wait = meta['backoff_until'] - now
+              else:
+                  wait = 1800
+                  meta['backoff_until'] = now + wait
               meta['last_reason'] = reason
               changed = True
               print('API blocked:', reason, '-> backing off', wait // 60, 'min')
