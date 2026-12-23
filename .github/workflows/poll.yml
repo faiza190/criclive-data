@@ -669,13 +669,127 @@ jobs:
                         meta.get('squad_calls', 0), 'squad calls today')
               return changed
 
+
+          # ---- Cricket news (public RSS -> news.json) -------------------
+          # Publishers' RSS hosts bot-block some phone networks/agents,
+          # which left the app News tab empty on a real device
+          # (23 Dec 2026). The poller fetches server-side every run and
+          # publishes headline+summary+thumbnail+link only; the full
+          # story stays on the publisher site. Zero CricketData quota.
+          NEWS_FEEDS = [
+              ('https://www.cricinfo.com/rss/content/story/feeds/7.xml',
+               'ESPNcricinfo', True),
+              ('https://www.cricinfo.com/rss/content/story/feeds/0.xml',
+               'ESPNcricinfo', False),
+              ('https://feeds.bbci.co.uk/sport/cricket/rss.xml',
+               'BBC Sport', False),
+          ]
+
+          def _clean_text(raw):
+              import html as _html
+              import re as _re
+              if not raw:
+                  return ''
+              text = _re.sub(r'<[^>]+>', ' ', raw)
+              text = _html.unescape(text)
+              return _re.sub(r'\s+', ' ', text).strip()
+
+          def update_news():
+              import email.utils
+              import re as _re
+              import xml.etree.ElementTree as ET
+              items = {}
+              for url, source, pak_feed in NEWS_FEEDS:
+                  try:
+                      req = urllib.request.Request(url, headers={
+                          'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) '
+                                        'AppleWebKit/537.36 (KHTML, like '
+                                        'Gecko) Chrome/120.0 Safari/537.36',
+                          'Accept': 'application/rss+xml, application/xml, '
+                                    'text/xml',
+                      })
+                      with urllib.request.urlopen(req, timeout=20) as resp:
+                          root = ET.fromstring(resp.read())
+                  except Exception as e:  # noqa: BLE001
+                      print('news feed failed:', url, e)
+                      continue
+                  for it in root.iter('item'):
+                      def _t(tag):
+                          el = it.find(tag)
+                          return el.text if el is not None else None
+                      title = _clean_text(_t('title'))
+                      link = _clean_text(_t('link'))
+                      if not title or not link:
+                          continue
+                      image = None
+                      for el in it.iter():
+                          if el.tag.endswith(('thumbnail', 'content',
+                                              'enclosure')):
+                              image = el.get('url')
+                              if image:
+                                  break
+                      if not image:
+                          m = _re.search(r'<img[^>]*src="([^"]+)"',
+                                         _t('description') or '')
+                          image = m.group(1) if m else None
+                      published = None
+                      raw_date = _t('pubDate')
+                      if raw_date:
+                          try:
+                              published = email.utils.parsedate_to_datetime(
+                                  raw_date).astimezone(
+                                  datetime.timezone.utc).isoformat()
+                          except Exception:  # noqa: BLE001
+                              published = None
+                      entry = {
+                          'title': title,
+                          'summary': _clean_text(_t('description')),
+                          'link': link,
+                          'source': source,
+                          'imageUrl': image,
+                          'publishedAt': published,
+                          'fromPakistanFeed': pak_feed,
+                      }
+                      old = items.get(link)
+                      if old is None or (pak_feed and
+                                         not old['fromPakistanFeed']):
+                          items[link] = entry
+              if not items:
+                  print('news: all feeds failed, keeping old news.json')
+                  return False
+              ordered = sorted(
+                  items.values(),
+                  key=lambda n: n['publishedAt'] or '', reverse=True)[:60]
+              publish('news.json', {
+                  'fetched_at': datetime.datetime.now(
+                      datetime.timezone.utc).isoformat(),
+                  'items': ordered,
+              })
+              print('news.json updated:', len(ordered), 'stories')
+              return True
+
           now = time.time()
           meta = load_meta()
+          news_changed = update_news()
           if meta.get('backoff_until', 0) > now:
-              print('In backoff until', meta['backoff_until'], '- skipping poll.')
+              print('In backoff until', meta['backoff_until'],
+                    '- skipping CricketData poll (news still updated).')
+              if news_changed:
+                  git('config', 'user.name', 'criclive-poller')
+                  git('config', 'user.email',
+                      'criclive-poller@users.noreply.github.com')
+                  git('add', '-A')
+                  diff = subprocess.run(['git', 'diff', '--cached',
+                                         '--quiet'])
+                  if diff.returncode != 0:
+                      stamp = time.strftime('%Y-%m-%dT%H:%MZ',
+                                            time.gmtime())
+                      git('commit', '-m', f'feed update {stamp}')
+                      git('push')
+                      print('Pushed news update.')
               raise SystemExit(0)
 
-          changed = False
+          changed = news_changed
           try:
               cur = api_get('currentMatches')
           except Exception as e:  # noqa: BLE001 - network failure -> backoff path
