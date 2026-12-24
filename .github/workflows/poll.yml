@@ -757,9 +757,18 @@ jobs:
               if not items:
                   print('news: all feeds failed, keeping old news.json')
                   return False
-              ordered = sorted(
+              by_date = sorted(
                   items.values(),
-                  key=lambda n: n['publishedAt'] or '', reverse=True)[:60]
+                  key=lambda n: n['publishedAt'] or '', reverse=True)
+              # Pakistan feed stories arrive slowly; reserve slots so the
+              # newest-60 cap never pushes them all out (24 Dec 2026:
+              # 0 Pakistan stories in news.json). All countries still show.
+              pak = [n for n in by_date if n['fromPakistanFeed']][:20]
+              rest = [n for n in by_date
+                      if not n['fromPakistanFeed']][:60 - len(pak)]
+              ordered = sorted(
+                  pak + rest,
+                  key=lambda n: n['publishedAt'] or '', reverse=True)
               publish('news.json', {
                   'fetched_at': datetime.datetime.now(
                       datetime.timezone.utc).isoformat(),
