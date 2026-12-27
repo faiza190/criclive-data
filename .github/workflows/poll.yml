@@ -545,6 +545,300 @@ jobs:
                             [len(t['playingXi']) for t in xi])
               return changed
 
+          # ---- Player stats (aggregated from cached scorecards) -------
+          # CricketData documents players_info (career profile) needing a
+          # player id, but it costs 1 hit per player: a full XI both
+          # sides is 22 hits, impossible inside the 96/day caps already
+          # spent on scores/scorecards/squads. So player pages show
+          # stats aggregated ONLY from scorecards already cached in
+          # this feed (zero extra API calls), and the app labels them
+          # as this-app/recent-matches stats, never career stats.
+          # Scorecards prune after ~4 days, so players.json naturally
+          # holds recent matches only.
+          PLAYERS = 'players.json'
+
+          def _player_ref(v):
+              """(id, name) from a scorecard player field, or ('', '')."""
+              if isinstance(v, dict):
+                  name = str(v.get('name') or '').strip()
+                  pid = str(v.get('id') or '').strip()
+              else:
+                  name, pid = str(v or '').strip(), ''
+              if not _real_name(name):
+                  return '', ''
+              return pid, name
+
+          def _innings_batting_teams(card_entry, teams):
+              """Batting-team index per innings, -1 when unproven.
+
+              Same honesty rules as derive_playing_xi: comma-joined
+              labels prove nothing; attribute by label, then by the
+              two-innings complement, then by player overlap.
+              """
+              team_names = [str(t).strip() for t in teams if str(t).strip()]
+              innings = [i for i in card_entry.get('scorecard') or []
+                         if isinstance(i, dict)]
+              if len(team_names) != 2:
+                  return [-1] * len(innings)
+
+              def names(inn, batting_side):
+                  out = []
+                  if batting_side:
+                      rows = [(b.get('batsman')) for b in
+                              inn.get('batting') or [] if isinstance(b, dict)]
+                  else:
+                      rows = [(b.get('bowler')) for b in
+                              inn.get('bowling') or [] if isinstance(b, dict)]
+                      for b in inn.get('batting') or []:
+                          if isinstance(b, dict):
+                              rows += [b.get('bowler'), b.get('catcher')]
+                      rows += [(c.get('catcher')) for c in
+                               inn.get('catching') or []
+                               if isinstance(c, dict)]
+                  for r in rows:
+                      n = _player_name(r)
+                      if _real_name(n):
+                          out.append(n.lower())
+                  return out
+
+              def label_team(raw):
+                  label = str(raw or '').strip()
+                  if not label or ',' in label:
+                      return -1
+                  part = label
+                  for suffix in (' Inning 1', ' Inning 2', ' Innings 1',
+                                 ' Innings 2', ' Inning 3', ' Inning 4'):
+                      if part.lower().endswith(suffix.lower()):
+                          part = part[:-len(suffix)].strip()
+                          break
+                  for t, name in enumerate(team_names):
+                      if part.lower() == name.lower():
+                          return t
+                  return -1
+
+              batting_team = [label_team(i.get('inning')) for i in innings]
+              real = [i for i, inn in enumerate(innings)
+                      if inn.get('batting') or inn.get('bowling')]
+              if len(real) == 2 and \
+                      (batting_team[real[0]] >= 0) != \
+                      (batting_team[real[1]] >= 0):
+                  known = real[0] if batting_team[real[0]] >= 0 else real[1]
+                  other = real[1] if known == real[0] else real[0]
+                  batting_team[other] = 1 - batting_team[known]
+              for _ in range(len(innings)):
+                  placed = [set(), set()]
+                  for i, inn in enumerate(innings):
+                      t = batting_team[i]
+                      if t < 0:
+                          continue
+                      placed[t].update(names(inn, True))
+                      placed[1 - t].update(names(inn, False))
+                  progressed = False
+                  for i, inn in enumerate(innings):
+                      if batting_team[i] >= 0:
+                          continue
+                      bat, field = names(inn, True), names(inn, False)
+                      def score(t):
+                          return sum(n in placed[t] for n in bat) + \
+                              sum(n in placed[1 - t] for n in field)
+                      s0, s1 = score(0), score(1)
+                      if s0 != s1 and (s0 > 0 or s1 > 0):
+                          batting_team[i] = 0 if s0 > s1 else 1
+                          progressed = True
+                  if not progressed:
+                      break
+              return batting_team
+
+          def build_players():
+              """Aggregate players.json from cached scorecards (free)."""
+              cards = load_json_file(SCORECARDS, {}).get('data', {}) or {}
+              players = {}
+
+              def entry_for(pid, name):
+                  key = pid or name.lower()
+                  e = players.get(key)
+                  if e is None:
+                      e = players[key] = {
+                          'id': pid, 'name': name, 'teams': [],
+                          '_matches': set(), 'keeper': False,
+                          'batting': {'innings': 0, 'notOuts': 0, 'runs': 0,
+                                      'balls': 0, 'fours': 0, 'sixes': 0,
+                                      'highScore': 0,
+                                      'highScoreNotOut': False,
+                                      'fifties': 0, 'hundreds': 0,
+                                      'ducks': 0},
+                          'bowling': {'innings': 0, 'balls': 0, 'maidens': 0,
+                                      'runs': 0, 'wickets': 0,
+                                      'bestWickets': 0, 'bestRuns': 0,
+                                      'fiveWickets': 0},
+                          'fielding': {'catches': 0, 'stumpings': 0,
+                                       'runOuts': 0},
+                      }
+                  elif pid and not e['id']:
+                      e['id'] = pid
+                  return e
+
+              def note_team(e, team):
+                  if team and team not in e['teams']:
+                      e['teams'].append(team)
+
+              for mid, card in cards.items():
+                  if not isinstance(card, dict) or not card.get('scorecard'):
+                      continue
+                  teams = [str(t).strip() for t in card.get('teams') or []
+                           if str(t).strip()]
+                  batting_team = _innings_batting_teams(card, teams)
+                  for idx, inn in enumerate(card.get('scorecard') or []):
+                      if not isinstance(inn, dict):
+                          continue
+                      t = batting_team[idx] if idx < len(batting_team) else -1
+                      bat_team = teams[t] if 0 <= t < len(teams) else ''
+                      bowl_team = teams[1 - t] \
+                          if 0 <= t < len(teams) and len(teams) == 2 else ''
+                      batting = [b for b in inn.get('batting') or []
+                                 if isinstance(b, dict)]
+                      wickets = sum(
+                          1 for b in batting
+                          if str(b.get('dismissal') or '').lower()
+                          .replace(' ', '') not in
+                          ('', 'notout', 'retiredhurt'))
+                      for pos, b in enumerate(batting):
+                          pid, name = _player_ref(b.get('batsman'))
+                          if name:
+                              e = entry_for(pid, name)
+                              e['_matches'].add(mid)
+                              note_team(e, bat_team)
+                              dismissal = str(b.get('dismissal') or '') \
+                                  .lower().replace(' ', '')
+                              runs = b.get('r') or 0
+                              balls = b.get('b') or 0
+                              batted = dismissal not in ('', 'notout') or \
+                                  balls > 0 or runs > 0 or \
+                                  pos < wickets + 2
+                              # Rows past wickets+2 with no dismissal and
+                              # no balls are did-not-bat XI listings.
+                              if batted and not (
+                                      dismissal in ('', 'notout')
+                                      and balls == 0 and runs == 0
+                                      and pos >= wickets + 2):
+                                  bat = e['batting']
+                                  bat['innings'] += 1
+                                  if dismissal in ('', 'notout',
+                                                   'retiredhurt'):
+                                      bat['notOuts'] += 1
+                                  bat['runs'] += runs
+                                  bat['balls'] += balls
+                                  bat['fours'] += b.get('4s') or 0
+                                  bat['sixes'] += b.get('6s') or 0
+                                  if runs > bat['highScore'] or (
+                                          runs == bat['highScore'] and
+                                          dismissal in ('', 'notout')):
+                                      bat['highScore'] = runs
+                                      bat['highScoreNotOut'] = \
+                                          dismissal in ('', 'notout')
+                                  if runs >= 100:
+                                      bat['hundreds'] += 1
+                                  elif runs >= 50:
+                                      bat['fifties'] += 1
+                                  if runs == 0 and dismissal not in (
+                                          '', 'notout', 'retiredhurt'):
+                                      bat['ducks'] += 1
+                          # Fielder/bowler named in a dismissal played too.
+                          for field in ('bowler', 'catcher'):
+                              pid2, name2 = _player_ref(b.get(field))
+                              if name2:
+                                  e2 = entry_for(pid2, name2)
+                                  e2['_matches'].add(mid)
+                                  note_team(e2, bowl_team)
+                                  if field == 'catcher' and str(
+                                          b.get('dismissal') or '').lower() \
+                                          .replace(' ', '') == 'stumped':
+                                      e2['keeper'] = True
+                      for bw in inn.get('bowling') or []:
+                          if not isinstance(bw, dict):
+                              continue
+                          pid, name = _player_ref(bw.get('bowler'))
+                          if not name:
+                              continue
+                          e = entry_for(pid, name)
+                          e['_matches'].add(mid)
+                          note_team(e, bowl_team)
+                          overs = bw.get('o') or 0
+                          balls = int(overs) * 6 + \
+                              round((overs - int(overs)) * 10)
+                          if balls <= 0 and not (bw.get('w') or bw.get('r')):
+                              continue
+                          bowl = e['bowling']
+                          bowl['innings'] += 1
+                          bowl['balls'] += balls
+                          bowl['maidens'] += bw.get('m') or 0
+                          bowl['runs'] += bw.get('r') or 0
+                          wkts = bw.get('w') or 0
+                          bowl['wickets'] += wkts
+                          if wkts > bowl['bestWickets'] or (
+                                  wkts == bowl['bestWickets'] and wkts > 0
+                                  and (bw.get('r') or 0) < bowl['bestRuns']):
+                              bowl['bestWickets'] = wkts
+                              bowl['bestRuns'] = bw.get('r') or 0
+                          if wkts >= 5:
+                              bowl['fiveWickets'] += 1
+                      catching = [c for c in inn.get('catching') or []
+                                  if isinstance(c, dict)]
+                      if catching:
+                          for c in catching:
+                              pid, name = _player_ref(c.get('catcher'))
+                              if not name:
+                                  continue
+                              e = entry_for(pid, name)
+                              e['_matches'].add(mid)
+                              note_team(e, bowl_team)
+                              e['fielding']['catches'] += c.get('catch') or 0
+                              e['fielding']['stumpings'] += \
+                                  c.get('stumped') or 0
+                              e['fielding']['runOuts'] += c.get('runout') or 0
+                              if c.get('stumped'):
+                                  e['keeper'] = True
+                      else:
+                          # No catching list: count dismissal fielders.
+                          for b in batting:
+                              pid, name = _player_ref(b.get('catcher'))
+                              if not name:
+                                  continue
+                              kind = str(b.get('dismissal') or '').lower() \
+                                  .replace(' ', '')
+                              e = entry_for(pid, name)
+                              if kind in ('catch', 'caught', 'cb',
+                                          'caughtandbowled'):
+                                  e['fielding']['catches'] += 1
+                              elif kind == 'stumped':
+                                  e['fielding']['stumpings'] += 1
+                                  e['keeper'] = True
+                              elif kind == 'runout':
+                                  e['fielding']['runOuts'] += 1
+
+              out = {}
+              for key, e in players.items():
+                  e = dict(e)
+                  e['matches'] = len(e.pop('_matches'))
+                  out[key] = e
+              return out
+
+          def update_players():
+              """Publish players.json when it changed (zero API calls)."""
+              data = build_players()
+              old = load_json_file(PLAYERS, {}).get('data', {}) or {}
+              if old == data:
+                  return False
+              publish(PLAYERS, {
+                  'status': 'success',
+                  'fetched_at': datetime.datetime.now(
+                      datetime.timezone.utc).isoformat(),
+                  'data': data,
+              })
+              print('players.json updated:', len(data), 'players')
+              return True
+
+
           def update_squads(cur, meta, now):
               """Cache playing XI / squads into squads.json within budget."""
               today = datetime.datetime.now(
@@ -783,6 +1077,8 @@ jobs:
           if meta.get('backoff_until', 0) > now:
               print('In backoff until', meta['backoff_until'],
                     '- skipping CricketData poll (news still updated).')
+              if update_players():
+                  news_changed = True
               if news_changed:
                   git('config', 'user.name', 'criclive-poller')
                   git('config', 'user.email',
@@ -816,6 +1112,8 @@ jobs:
                   changed = True
               if 'backoff_until' not in meta and \
                       update_squads(cur, meta, now):
+                  changed = True
+              if update_players():
                   changed = True
           else:
               reason = str(cur.get('reason', 'unknown'))
