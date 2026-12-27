@@ -1,0 +1,48 @@
+name: Build career stats
+
+# Weekly: builds players_career.json from free open data so the app can
+# show Cricbuzz-style career stats without spending CricketData quota
+# (players_info costs 1 hit/player; the score poller already uses
+# 96/100 hits/day). Completely separate from the 20-minute poller.
+#
+# Sources: Cricsheet ball-by-ball open data (ODC-BY 1.0 — credit shown
+# in the app), international Test/ODI/T20I + PSL from 2001; Wikidata
+# (CC0) for DOB/country/photo, joined by ESPNcricinfo ID. No scraping,
+# no API key, nothing paid. See career_stats.py.
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'   # Mondays 03:17 UTC (08:17 PKT)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: career-stats
+  cancel-in-progress: false
+
+jobs:
+  career:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build players_career.json
+        run: python3 career_stats.py
+
+      - name: Publish if changed
+        run: |
+          git config user.name 'criclive-poller'
+          git config user.email 'criclive-poller@users.noreply.github.com'
+          git add players_career.json
+          if git diff --cached --quiet; then
+            echo 'players_career.json unchanged'
+          else
+            git commit -m "career stats update $(date -u +%Y-%m-%dT%H:%MZ)"
+            # The score poller pushes every ~20 min; rebase onto its
+            # latest commit instead of failing on a non-fast-forward.
+            git pull --rebase origin main
+            git push
+          fi
